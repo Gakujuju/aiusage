@@ -660,6 +660,19 @@ describe('formatCredentialExpiredMessage', () => {
     expect(message.body).toContain('最後に取得できたのは')
   })
 
+  it('gives the date and the days for an old failure, not a time of day and a pile of hours', () => {
+    // On the hub this said "06:47（1840時間1分前）" for a sign-in that had
+    // lapsed 76 days earlier.
+    const last = Date.UTC(2026, 8, 26, 21, 47)
+    const message = formatCredentialExpiredMessage({
+      device: 'hub', tool: 'claude-code', lastSuccessAt: last, now: last + 76 * 24 * 3600_000 + 16 * 3600_000,
+    })
+    const d = new Date(last)
+    expect(message.body).toContain(`${d.getMonth() + 1}/${d.getDate()} `)
+    expect(message.body).toContain('（76日前）')
+    expect(message.body).not.toMatch(/\d+時間\d+分前/)
+  })
+
   it('leaves out the elapsed line when the tool never succeeded here', () => {
     const message = formatCredentialExpiredMessage({
       device: 'desk',

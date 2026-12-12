@@ -558,11 +558,16 @@ export function formatCredentialExpiredMessage(input: CredentialExpiredInput): D
 
   const lines: string[] = ['利用枠の取得が止まっています。']
   if (input.lastSuccessAt != null) {
+    /*
+     * With the date, and in days once it is days. This said "06:47
+     * (1840時間1分前)" for a sign-in that had lapsed 76 days before: a time
+     * of day that looked like this morning, and a count nobody reads as days.
+     */
     const elapsed = input.now - input.lastSuccessAt
     lines.push(
       elapsed > 0
-        ? `最後に取得できたのは ${clockHHMM(input.lastSuccessAt)}（${formatDurationJa(elapsed)}前）`
-        : `最後に取得できたのは ${clockHHMM(input.lastSuccessAt)}`,
+        ? `最後に取得できたのは ${monthDayClock(input.lastSuccessAt)}（${formatElapsedJa(elapsed)}前）`
+        : `最後に取得できたのは ${monthDayClock(input.lastSuccessAt)}`,
     )
   }
   const recovery = CREDENTIAL_RECOVERY[input.tool]

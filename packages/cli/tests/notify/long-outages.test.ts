@@ -144,6 +144,25 @@ describe('notifyQuotaOutages', () => {
     expect(body).not.toContain('/login')
   })
 
+  it('stops once the tool answers again, even if a tier it no longer reports keeps its old failure', () => {
+    // The hub after /login: three tiers came back, two tiers the API had
+    // stopped sending stayed "auth since 9/27", and counting failed rows
+    // alone announced the outage as still going.
+    const withOld: QuotaResult = { ...ok('claude-code', T0), tiers: [
+      { name: 'five_hour', utilization: 10, resetsAt: null },
+      { name: 'retired_tier', utilization: 5, resetsAt: null },
+    ] }
+    round(T0, [withOld])
+    round(T0 + 76 * DAY, [failing('claude-code', T0 + 76 * DAY, 'auth')])
+    expect(rows('quota_outage')).toHaveLength(1)
+
+    round(T0 + 76 * DAY + HOUR, [ok('claude-code', T0 + 76 * DAY + HOUR)])
+    const stale = db.prepare("SELECT last_error_kind FROM quota_current WHERE tier = 'retired_tier'").get() as { last_error_kind: string }
+    expect(stale.last_error_kind).toBe('auth')
+    expect(notifyQuotaOutages(ctx(T0 + 90 * DAY))).toBe(0)
+    expect(rows('quota_outage')).toHaveLength(1)
+  })
+
   it('says nothing for a tool that has never answered here: there is no date to count from', () => {
     expect(round(T0 + 5 * DAY, [failing('claude-code', T0 + 5 * DAY, 'network')])).toBe(0)
   })

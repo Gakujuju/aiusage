@@ -412,11 +412,27 @@ export function notifySilentSpokes(
  */
 export function notifyQuotaOutages(ctx: QuotaNotifyContext): number {
   if (ctx.config?.enabled !== true) return 0
+  /*
+   * A tool is failing now only when none of its rows is clean.
+   *
+   * A failed round marks every row of the tool; a good round clears only the
+   * tiers the answer contained. A tier the API has stopped sending therefore
+   * keeps its old failure for ever - on the hub, two Claude tiers last seen
+   * on 2026-09-27 still said "auth" after the sign-in was fixed, and counting
+   * failed rows alone kept announcing a 76-day outage that had ended. So: the
+   * outage dates from the latest success of any tier, and exists only while
+   * no tier is clean.
+   */
   const rows = ctx.db.prepare(`
-    SELECT tool, MAX(last_success_at) AS last_success_at, MAX(last_error_kind) AS kind
-    FROM quota_current
-    WHERE device_instance_id = ? AND last_error_kind != ''
-    GROUP BY tool
+    SELECT q.tool,
+           MAX(q.last_success_at) AS last_success_at,
+           (SELECT q2.last_error_kind FROM quota_current q2
+             WHERE q2.tool = q.tool AND q2.device_instance_id = q.device_instance_id
+             ORDER BY q2.updated_at DESC LIMIT 1) AS kind
+    FROM quota_current q
+    WHERE q.device_instance_id = ?
+    GROUP BY q.tool
+    HAVING SUM(q.last_error_kind = '') = 0
   `).all(ctx.deviceInstanceId) as Array<{ tool: string; last_success_at: number | null; kind: string }>
   let enqueued = 0
   for (const row of rows) {
