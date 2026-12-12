@@ -616,6 +616,13 @@ export function outageNoticeWeek(startedAt: number, now: number, notifyAfterMs: 
   return Math.floor(past / OUTAGE_RENOTIFY_MS)
 }
 
+/*
+ * No count ("3回目"). The week number counts weeks since the threshold, not
+ * messages delivered: on the hub the first message ever sent for a 76-day
+ * outage said "11回目", claiming ten messages nobody had received.
+ */
+const RENOTICE_LINE = '続いている間は週に1回お知らせします。'
+
 /** "11/05 21:30", local time: these spans run over days, so the date matters. */
 function monthDayClock(ms: number): string {
   const date = new Date(ms)
@@ -657,9 +664,7 @@ export function formatSpokeSilentMessage(input: SpokeSilentInput): DiscordMessag
     `最後に届いたのは ${monthDayClock(input.lastHeartbeatAt)}（${formatElapsedJa(elapsed)}前）。`,
     '止まっているのか、使われていないだけなのかは、ハブからは分かりません。',
     'その端末で serve が動いているか、送り先（set-hub）が今のハブを指しているかで確かめられます。',
-    input.week > 0
-      ? `続いている間は週に1回お知らせします（${input.week + 1}回目）。`
-      : '続いている間は週に1回お知らせします。',
+    RENOTICE_LINE,
   ]
   return capMessage(title, lines.join('\n'))
 }
@@ -701,9 +706,7 @@ export function formatQuotaOutageMessage(input: QuotaOutageInput): DiscordMessag
   ]
   const recovery = input.kind === 'auth' ? CREDENTIAL_RECOVERY[input.tool] : undefined
   if (recovery) lines.push(recovery)
-  lines.push(input.week > 0
-    ? `続いている間は週に1回お知らせします（${input.week + 1}回目）。`
-    : '続いている間は週に1回お知らせします。')
+  lines.push(RENOTICE_LINE)
   return capMessage(title, lines.join('\n'))
 }
 

@@ -39,11 +39,12 @@ describe('formatElapsedJa', () => {
 
 describe('formatSpokeSilentMessage', () => {
   const at = Date.parse('2026-11-05T12:30:00Z')
-  it('counts the renotices after the first', () => {
+  it('does not number its notices: a late first notice would claim ones nobody received', () => {
     const first = formatSpokeSilentMessage({ spokeDevice: 'pc', lastHeartbeatAt: at, week: 0, now: at + 15 * DAY })
     const third = formatSpokeSilentMessage({ spokeDevice: 'pc', lastHeartbeatAt: at, week: 2, now: at + 29 * DAY })
     expect(first.body).not.toContain('回目')
-    expect(third.body).toContain('3回目')
+    expect(third.body).not.toContain('回目')
+    expect(third.body).toContain('週に1回')
   })
 })
 
