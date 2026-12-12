@@ -67,6 +67,24 @@ function findJsonlFiles(dir: string): string[] {
   return results
 }
 
+/**
+ * Codex's rollouts, both as written and as Codex later compresses them.
+ *
+ * Only Codex: .jsonl.zst is Codex's own format for an old session, and no
+ * other tool here writes one. See commands/compressed-rollout.ts.
+ */
+function findCodexRolloutFiles(dir: string): string[] {
+  const results: string[] = []
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name)
+      if (entry.isDirectory()) results.push(...findCodexRolloutFiles(fullPath))
+      else if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zst'))) results.push(fullPath)
+    }
+  } catch {}
+  return results
+}
+
 function findQoderSegmentFiles(dir: string): string[] {
   return findJsonlFiles(dir).filter((filePath) => {
     const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean)
@@ -826,7 +844,7 @@ export function discoverLogFiles(env: NodeJS.ProcessEnv = process.env): { tool: 
     const paths = unique(
       codexLogDirs(ctx, codexPath)
         .filter((dir) => existsSync(dir))
-        .flatMap((dir) => findJsonlFiles(dir))
+        .flatMap((dir) => findCodexRolloutFiles(dir))
     )
     if (paths.length > 0) results.push({ tool: 'codex', paths })
   }

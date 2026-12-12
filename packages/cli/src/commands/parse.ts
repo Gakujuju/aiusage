@@ -3,7 +3,7 @@ import { readFileSync, statSync, existsSync, openSync, readSync, closeSync } fro
 import { basename, join, dirname } from 'node:path'
 import { hostname, platform as osPlatform } from 'node:os'
 import { Aggregator, resolveExchangeRate, generateToolCallId, inferProvider, calculateCost, resolvePrice, generateRecordId, normalizeCodeFuseModel, parseTimestamp, type StatsRecord, type Tool } from '@aiusage/core'
-import type { ToolCallRecord } from '@aiusage/core'
+import type { ToolCallRecord, ParseResult as LineResult } from '@aiusage/core'
 import { insertRecord } from '../db/records.js'
 import { insertToolCall } from '../db/tool-calls.js'
 import { getState } from '../init.js'
@@ -24,6 +24,7 @@ import { runParseZcode } from './parse-zcode.js'
 import { runParseTrae } from './parse-trae.js'
 import { runParseCodeBuddy } from './parse-codebuddy.js'
 import type { ProgressInfo } from '../progress.js'
+import { isCompressedRollout, originalRolloutPath, readCompressedRollout, readLogText, newResultsOnly, type StoredTurn } from './compressed-rollout.js'
 
 interface ParseResult {
   parsedCount: number
@@ -556,8 +557,17 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         const stat = statSync(filePath)
         const entry = wm.getEntry(tool, filePath)
         const offset = entry?.offset ?? 0
+        /*
+         * A compressed Codex rollout is read once, whole, and its offset is
+         * a decoded-text offset rather than a file one - so "done" means
+         * this exact file was finished, not that a byte count was reached.
+         */
+        const compressed = isCompressedRollout(tool, filePath)
+        const finished = compressed
+          ? entry != null && entry.size === stat.size && entry.mtime === stat.mtimeMs
+          : offset >= stat.size
 
-        if (offset >= stat.size) {
+        if (finished) {
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue // No new data
         }
@@ -770,7 +780,17 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           continue
         }
 
-        const content = readFileSync(filePath, 'utf-8')
+        /*
+         * A compressed rollout is filed under the name it had as .jsonl and
+         * read whole; its results are held and only the turns the database
+         * does not have yet are written - see compressed-rollout.ts.
+         * Everything below that names the file uses sourcePath; only the
+         * watermark, which tracks this file on disk, keeps filePath.
+         */
+        const sourcePath = compressed ? originalRolloutPath(filePath) : filePath
+        const content = compressed ? readCompressedRollout(filePath) : readFileSync(filePath, 'utf-8')
+        const readFrom = compressed ? 0 : offset
+        const held: LineResult[] = []
         const lines = content.split('\n')
         let byteOffset = 0
 
@@ -784,7 +804,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
 
         const sessionId = tool === 'codefuse' && typeof firstData?.sessionId === 'string' && firstData.sessionId
           ? firstData.sessionId
-          : extractSessionId(filePath, tool)
+          : extractSessionId(sourcePath, tool)
         if (tool === 'codefuse' && filePath.endsWith('.jsonl')) {
           deleteCodeFuseSnapshotFallback(db, deviceInstanceId, sessionId)
         }
@@ -795,12 +815,12 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             continue
           }
 
-          if (byteOffset < offset) {
+          if (byteOffset < readFrom) {
             // Still run through the parser to update stateful fields like currentModel,
             // but discard results — we only emit records from the watermark onwards.
             aggregator.parseLine(line, aggregator.createContext({
               tool,
-              sourceFile: filePath,
+              sourceFile: sourcePath,
               lineOffset: byteOffset,
               sessionId,
               device,
@@ -814,7 +834,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
 
           const context = aggregator.createContext({
             tool,
-            sourceFile: filePath,
+            sourceFile: sourcePath,
             lineOffset: byteOffset,
             sessionId,
             device,
@@ -824,7 +844,9 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           })
 
           const result = aggregator.parseLine(line, context)
-          if (result) {
+          if (result && compressed) {
+            held.push(result)
+          } else if (result) {
             if (result.record) {
               insertRecord(db, result.record)
               parsedCount++
@@ -852,10 +874,27 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           }
         }
 
+        if (compressed) {
+          const stored = db.prepare(
+            `SELECT id, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+             FROM records WHERE tool = ? AND device_instance_id = ? AND source_file = ?`,
+          ).all(tool, deviceInstanceId, sourcePath) as StoredTurn[]
+          for (const result of newResultsOnly(held, stored)) {
+            if (result.record) {
+              insertRecord(db, result.record)
+              parsedCount++
+            }
+            for (const tc of result.toolCalls) {
+              insertToolCall(db, tc)
+              toolCallCount++
+            }
+          }
+        }
+
         // Write cwd for all records from this file that don't have it yet.
         // Bump updated_at so a cwd added to already-synced records re-propagates.
         if (fileCwd) {
-          db.prepare(`UPDATE records SET cwd = ?, updated_at = ? WHERE source_file = ? AND cwd = ''`).run(fileCwd, Date.now(), filePath)
+          db.prepare(`UPDATE records SET cwd = ?, updated_at = ? WHERE source_file = ? AND cwd = ''`).run(fileCwd, Date.now(), sourcePath)
         }
 
         wm.setEntry(tool, filePath, {
@@ -1460,7 +1499,7 @@ function backfillCodexModels(db: Database.Database): void {
 
   for (const [sourceFile, fileRows] of byFile) {
     try {
-      const content = readFileSync(sourceFile, 'utf-8')
+      const content = readLogText(sourceFile)
       const lines = content.split('\n')
 
       // Build a map: line_offset → model at that point in the file
@@ -1518,7 +1557,7 @@ function backfillMissingToolCalls(db: Database.Database, exchangeRate?: number):
 
   for (const [sourceFile, fileRows] of rowsByFile) {
     try {
-      const content = readFileSync(sourceFile, 'utf-8')
+      const content = readLogText(sourceFile)
       const lines = content.split('\n')
       const aggregator = new Aggregator()
       const recordIdByOffset = new Map<number, string>()
