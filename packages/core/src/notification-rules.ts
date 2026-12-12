@@ -515,9 +515,17 @@ export function formatQuotaMessage(input: QuotaMessageInput): DiscordMessage {
  * The Claude wording names `claude doctor` because that is what the scheduled
  * refresh runs; if this notification arrives at all, that task is the first
  * thing to check.
+ *
+ * It names /login first, though. `claude doctor` renews an access token while
+ * the sign-in behind it is still good, and does nothing at all once the
+ * sign-in itself has lapsed: on the hub the refresh task ran it 10,347 times
+ * after 2026-09-27 without the expiry moving once. This message cannot tell
+ * which of the two it is being sent for, so it gives the remedy that works
+ * for both and then the cheaper one that works for one - advice that fits
+ * only the easy case is how someone runs the wrong command for a morning.
  */
 const CREDENTIAL_RECOVERY: Record<string, string> = {
-  'claude-code': '復旧: claude を起動するか claude doctor を実行すると更新されます',
+  'claude-code': '復旧: claude を起動して /login でサインインし直してください（期限が近いだけなら claude doctor でも更新されます）',
   codex: '復旧: codex にログインし直してください',
 }
 

@@ -26,6 +26,7 @@ import { drainAgentEventSpool } from './agent-event.js'
 import { runHubUpload, type HubUploadResult } from '../sync/hub-upload.js'
 import { runCodexLogTick } from '../agent/codex-log-watcher.js'
 import { queryAllQuotas } from '../quota.js'
+import { listenWithRetry } from './secondary-listener.js'
 import { hostname, platform } from 'node:os'
 import { fetchExchangeRate, CACHE_TTL_MS } from '@aiusage/core'
 import type Database from 'better-sqlite3'
@@ -783,20 +784,30 @@ export function serve(options: ServeOptions): void {
    * address that is not up yet — Tailscale not running, most likely — and
    * losing the hook pipeline and the notifier because a VPN is down would
    * cost far more than the dashboard being unreachable from a phone.
+   *
+   * Stepped over, and then asked again: "not up yet" is the ordinary state
+   * of a tailnet address at logon, and giving up on the first refusal left
+   * the hub off that address until someone restarted serve. The waiting is
+   * in secondary-listener.ts.
    */
+  const secondaryStops: Array<() => void> = []
   const listenSecondary = (host: string): void => {
     const extra = http.createServer(handleRequest)
-    extra.on('error', (error: NodeJS.ErrnoException) => {
-      console.warn(
-        `[serve] could not listen on ${host}:${currentPort} (${error.code ?? error.message}); ` +
-        'the other addresses are unaffected'
-      )
-    })
-    extra.on('listening', () => {
-      console.log(`aiusage serve also listening on http://${host}:${currentPort} (${scopeLabel})`)
-    })
     extraServers.push(extra)
-    extra.listen(currentPort, host)
+    const port = currentPort
+    const { stop } = listenWithRetry({
+      server: extra,
+      host,
+      port,
+      warn: (message) => console.warn(message),
+      onListening: ({ attempts, waitedMs }) => {
+        const after = attempts > 1
+          ? ` — after ${attempts} attempts over ${Math.max(1, Math.round(waitedMs / 60_000))} min`
+          : ''
+        console.log(`aiusage serve also listening on http://${host}:${port} (${scopeLabel})${after}`)
+      },
+    })
+    secondaryStops.push(stop)
   }
 
   const listenOnPort = (port: number): void => {
@@ -877,6 +888,7 @@ export function serve(options: ServeOptions): void {
     clearInterval(pushSender)
     clearInterval(portFileHeartbeat)
     notificationSender.stop()
+    for (const stop of secondaryStops) stop()
     for (const extra of extraServers) extra.close()
     server.close(() => {
       process.exit(0)
@@ -891,6 +903,7 @@ export function serve(options: ServeOptions): void {
     clearInterval(pushSender)
     clearInterval(portFileHeartbeat)
     notificationSender.stop()
+    for (const stop of secondaryStops) stop()
     for (const extra of extraServers) extra.close()
     server.close(() => {
       process.exit(0)

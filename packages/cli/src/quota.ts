@@ -90,13 +90,48 @@ function readFromKeychain(service: string): string | null {
 
 // ── Claude Code credential reading ──────────────────────────────────────────
 
-interface ClaudeCredResult {
+export interface ClaudeCredResult {
   token: string | null
   status: CredentialStatus
   message: string | null
 }
 
-function parseClaudeCredJson(content: string): ClaudeCredResult {
+/**
+ * What to say when the file is there and the token in it is the empty string.
+ *
+ * That is what Claude Code leaves behind when a sign-in ends: the entry, the
+ * plan and the tier stay, and accessToken / refreshToken are blanked. It is
+ * not a file this reader cannot understand - it understands it exactly, and
+ * what it says is "signed out".
+ *
+ * Measured on the hub, 2026-12-12: refreshTokenExpiresAt was 2026-09-27 01:20
+ * local, the last refresh that worked was 22:51 the evening before, and the
+ * file was rewritten with empty tokens at 06:51:02 - the same second the next
+ * refresh failed. `claude auth status` reports loggedIn: false. Nothing was
+ * moved to another store; the Windows Credential Manager holds no entry for
+ * it. The refresh token simply reached its date.
+ *
+ * So the message names the state and the one thing that ends it. A date is
+ * given when the file has one and it has passed, because "since when" is the
+ * first question and the file already knows.
+ */
+function signedOutMessage(entry: Record<string, unknown>): string {
+  const expiry = entry['refreshTokenExpiresAt']
+  let since = ''
+  if (typeof expiry === 'number' && Number.isFinite(expiry) && expiry > 0) {
+    const ms = expiry > 1e12 ? expiry : expiry * 1000
+    if (ms < Date.now()) {
+      // sv-SE formats as YYYY-MM-DD, in this machine's own time zone.
+      since = ` The sign-in lapsed on ${new Date(ms).toLocaleDateString('sv-SE')}, when its refresh token expired.`
+    }
+  }
+  return 'Claude Code is signed out on this machine: the credentials file is present but its tokens are empty.' +
+    since +
+    ' Nothing here can renew it - run `claude` and /login on this machine to sign in again.'
+}
+
+/** Exported for tests; the module's callers go through readClaudeCredentials. */
+export function parseClaudeCredJson(content: string): ClaudeCredResult {
   let parsed: Record<string, unknown>
   try {
     parsed = JSON.parse(content)
@@ -109,9 +144,29 @@ function parseClaudeCredJson(content: string): ClaudeCredResult {
     return { token: null, status: 'parse_error', message: 'No OAuth entry found in credentials' }
   }
 
-  const accessToken = entry['accessToken'] as string | undefined
-  if (!accessToken) {
-    return { token: null, status: 'parse_error', message: 'accessToken is empty or missing' }
+  const accessToken = entry['accessToken']
+  if (accessToken === '') {
+    /*
+     * 'expired', not 'parse_error' - and this is the whole of why the hub's
+     * Claude quota was dead for 77 days without anyone being told.
+     *
+     * There is a notification for exactly this ("資格情報が失効"), and it
+     * fires on the 'auth' error kind, which classifyQuotaError returns only
+     * for an expired credential. A sign-out used to arrive here as
+     * parse_error, classify as 'parse', and fall through before the
+     * notifier: 20,699 consecutive failures, zero messages. The alarm
+     * existed; the event it was built for reached it under another name.
+     */
+    return { token: null, status: 'expired', message: signedOutMessage(entry) }
+  }
+  if (typeof accessToken !== 'string') {
+    // The field is not there at all, or is not text: that is a shape this
+    // reader does not know, which is what parse_error is for.
+    return {
+      token: null,
+      status: 'parse_error',
+      message: 'The credentials file has an OAuth entry but no accessToken field - a layout this version does not read.',
+    }
   }
 
   if (isExpired(entry['expiresAt'])) {
@@ -122,20 +177,31 @@ function parseClaudeCredJson(content: string): ClaudeCredResult {
 }
 
 function readClaudeCredentials(): ClaudeCredResult {
-  // Try macOS Keychain first
+  /*
+   * The OS store first, where there is one. That is macOS only.
+   *
+   * On Windows there is nothing to read first: Claude Code 2.1.251 keeps its
+   * sign-in in ~/.claude/.credentials.json and the Credential Manager has no
+   * entry for it (checked 2026-12-12 - 83 credentials, none of them this).
+   * Reading a vault target nobody has seen would be code written against a
+   * guess, so it is not here; if a later version does move the sign-in, the
+   * file will be missing or its entry gone, and that is a different message
+   * from the one below.
+   */
   const keychainJson = readFromKeychain('Claude Code-credentials')
+  let signedOutInKeychain: ClaudeCredResult | null = null
   if (keychainJson) {
     const keychainResult = parseClaudeCredJson(keychainJson)
-    if (keychainResult.status === 'valid' || keychainResult.status === 'expired') {
-      return keychainResult
-    }
-    // Keychain data unusable (parse_error / not_found) — fall through to file
+    // A token wins outright. A signed-out keychain is remembered but the file
+    // is still asked: the two can disagree, and a token anywhere beats none.
+    if (keychainResult.token) return keychainResult
+    if (keychainResult.status === 'expired') signedOutInKeychain = keychainResult
   }
 
   // Fall back to ~/.claude/.credentials.json
   const credPath = join(homedir(), '.claude', '.credentials.json')
   if (!existsSync(credPath)) {
-    return { token: null, status: 'not_found', message: null }
+    return signedOutInKeychain ?? { token: null, status: 'not_found', message: null }
   }
 
   let content: string
