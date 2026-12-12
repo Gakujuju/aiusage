@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { mkdirSync, writeFileSync, rmSync, unlinkSync, existsSync, mkdtempSync } from 'node:fs'
 import type { ParseResult } from '@aiusage/core'
 import { initializeDatabase } from '../../src/db/index.js'
-import { newResultsOnly, readLogText, originalRolloutPath, isCompressedRollout, type StoredTurn } from '../../src/commands/compressed-rollout.js'
+import { newResultsOnly, readLogText, originalRolloutPath, isCompressedRollout, type StoredTurn } from '../../src/commands/codex-rollouts.js'
 
 const testDir = join(tmpdir(), 'aiusage-compressed-rollout-test')
 
@@ -119,7 +119,7 @@ describe('paths', () => {
 
 // ── end to end, through runParse ──────────────────────────────────────────
 
-describe('runParse over compressed Codex rollouts', () => {
+describe('runParse over Codex rollouts, compressed or not', () => {
   const sessions = join(testDir, '.codex', 'sessions', '2026', '11', '22')
   const plain = join(sessions, 'rollout-2026-11-22T21-00-00-0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001.jsonl')
   const packed = plain + '.zst'
@@ -229,6 +229,62 @@ describe('runParse over compressed Codex rollouts', () => {
     const result = await runParse(db)
     expect(result.errors.join('\n')).toMatch(/truncated|zstd/)
     expect(rows()).toHaveLength(0)
+  })
+
+  // ── plain .jsonl: the same rule, the same function ─────────────────────
+
+  const toolCalls = () => (db.prepare('SELECT COUNT(*) n FROM tool_calls').get() as { n: number }).n
+
+  it('does not file a turn twice when Codex moves it within a .jsonl, however often it is read', async () => {
+    // What made the 47 pairs: the last turn moved further into the file,
+    // the file's size changed, and the read resumed at the old offset.
+    writeFileSync(plain, text([meta(), turnContext(), call('Read', T0 + 500), turnA, turnB]))
+    await runParse(db)
+    expect(rows()).toHaveLength(2)
+    const calls = toolCalls()
+
+    writeFileSync(plain, text([meta(), turnContext(), call('Read', T0 + 500), turnA, filler(900), turnB]))
+    await runParse(db)
+    await runParse(db)
+    expect(rows().map((r) => r.input_tokens)).toEqual([100, 200])
+    expect(toolCalls()).toBe(calls)
+  })
+
+  it('still files a turn appended to a .jsonl', async () => {
+    writeFileSync(plain, text([meta(), turnContext(), turnA]))
+    await runParse(db)
+    writeFileSync(plain, text([meta(), turnContext(), turnA, turnB]))
+    await runParse(db)
+    expect(rows().map((r) => r.input_tokens)).toEqual([100, 200])
+  })
+
+  it('files a line that was half-written when it was first read', async () => {
+    // Resuming from an offset lost this line for good: the offset was set
+    // past the half, and the finished line began before it.
+    writeFileSync(plain, text([meta(), turnContext(), turnA]) + turnB.slice(0, 40))
+    await runParse(db)
+    expect(rows()).toHaveLength(1)
+    writeFileSync(plain, text([meta(), turnContext(), turnA, turnB]))
+    await runParse(db)
+    expect(rows().map((r) => r.input_tokens)).toEqual([100, 200])
+  })
+
+  it('does not read an unchanged .jsonl again', async () => {
+    writeFileSync(plain, text([meta(), turnContext(), turnA]))
+    await runParse(db)
+    db.prepare('DELETE FROM records').run()
+    await runParse(db)
+    expect(rows()).toHaveLength(0)
+  })
+
+  it('does not rewrite a stored row when the file is read again', async () => {
+    writeFileSync(plain, text([meta(), turnContext(), turnA]))
+    await runParse(db)
+    const before = db.prepare('SELECT id, ingested_at, updated_at FROM records').all()
+    writeFileSync(plain, text([meta(), turnContext(), turnA, turnB]))
+    await runParse(db)
+    const after = db.prepare('SELECT id, ingested_at, updated_at FROM records').all() as Array<{ id: string }>
+    expect(after.filter((r) => (before as Array<{ id: string }>).some((b) => b.id === r.id))).toEqual(before)
   })
 })
 

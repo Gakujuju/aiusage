@@ -24,7 +24,7 @@ import { runParseZcode } from './parse-zcode.js'
 import { runParseTrae } from './parse-trae.js'
 import { runParseCodeBuddy } from './parse-codebuddy.js'
 import type { ProgressInfo } from '../progress.js'
-import { isCompressedRollout, originalRolloutPath, readCompressedRollout, readLogText, newResultsOnly, type StoredTurn } from './compressed-rollout.js'
+import { isCompressedRollout, originalRolloutPath, readCompressedRollout, readLogText, newResultsOnly, type StoredTurn } from './codex-rollouts.js'
 
 interface ParseResult {
   parsedCount: number
@@ -558,12 +558,15 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         const entry = wm.getEntry(tool, filePath)
         const offset = entry?.offset ?? 0
         /*
-         * A compressed Codex rollout is read once, whole, and its offset is
-         * a decoded-text offset rather than a file one - so "done" means
-         * this exact file was finished, not that a byte count was reached.
+         * Codex rollouts, compressed or not, are read whole every time they
+         * change, and only turns the database does not hold yet are written
+         * (codex-rollouts.ts). Codex rewrites them in place, so a byte count
+         * says nothing about what has been read: "done" means this exact
+         * file - same size, same modified time - was read before.
          */
         const compressed = isCompressedRollout(tool, filePath)
-        const finished = compressed
+        const wholeRead = tool === 'codex'
+        const finished = wholeRead
           ? entry != null && entry.size === stat.size && entry.mtime === stat.mtimeMs
           : offset >= stat.size
 
@@ -781,15 +784,16 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         }
 
         /*
-         * A compressed rollout is filed under the name it had as .jsonl and
-         * read whole; its results are held and only the turns the database
-         * does not have yet are written - see compressed-rollout.ts.
-         * Everything below that names the file uses sourcePath; only the
-         * watermark, which tracks this file on disk, keeps filePath.
+         * A Codex rollout is read from its first line, its results are held,
+         * and only the turns the database does not have yet are written -
+         * see codex-rollouts.ts. A compressed one is filed under the name it
+         * had as .jsonl. Everything below that names the file uses
+         * sourcePath; only the watermark, which tracks this file on disk,
+         * keeps filePath.
          */
         const sourcePath = compressed ? originalRolloutPath(filePath) : filePath
         const content = compressed ? readCompressedRollout(filePath) : readFileSync(filePath, 'utf-8')
-        const readFrom = compressed ? 0 : offset
+        const readFrom = wholeRead ? 0 : offset
         const held: LineResult[] = []
         const lines = content.split('\n')
         let byteOffset = 0
@@ -844,7 +848,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           })
 
           const result = aggregator.parseLine(line, context)
-          if (result && compressed) {
+          if (result && wholeRead) {
             held.push(result)
           } else if (result) {
             if (result.record) {
@@ -874,7 +878,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           }
         }
 
-        if (compressed) {
+        if (wholeRead) {
           const stored = db.prepare(
             `SELECT id, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
              FROM records WHERE tool = ? AND device_instance_id = ? AND source_file = ?`,

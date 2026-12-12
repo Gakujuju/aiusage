@@ -22,13 +22,25 @@
  *
  * Codex record ids are built from (device, source file, byte offset), so a
  * byte offset is only an identity for as long as nobody rewrites the file.
- * Hence the two rules below:
+ * Hence the rules below, for every Codex rollout, compressed or not:
  *
+ *  - it is read whole, every time it changes, and a turn the database
+ *    already holds - by id, or failing that by the same timestamp and token
+ *    counts in the same file - is not written again. A turn that is
+ *    genuinely new is. One function decides this for both kinds of file;
  *  - a compressed rollout is filed under the name it had as .jsonl, so a
- *    turn whose bytes did not move gets its old id back;
- *  - it is read whole, and a turn the database already holds - by id, or
- *    failing that by the same timestamp and token counts in the same file -
- *    is not written again. A turn that is genuinely new is.
+ *    turn whose bytes did not move gets its old id back.
+ *
+ * Resuming from a byte offset, which is what .jsonl did until 2026-12-12,
+ * is what filed the same turn twice: 47 pairs on the hub. It also lost any
+ * line caught half-written - the offset was set past it, and the finished
+ * line began before the offset. Reading whole has neither problem.
+ *
+ * Not written again also means not rewritten: insertRecord is INSERT OR
+ * REPLACE, which deletes the row first. The upstream project found that
+ * this drops a row's tool calls and sync state (5d19e95), and this schema
+ * has the same two cascading references (tool_calls, sync_record_state).
+ * Skipping a turn that is already stored never goes near it.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import type { ParseResult, Tool } from '@aiusage/core'
