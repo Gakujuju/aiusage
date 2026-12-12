@@ -20,6 +20,10 @@ export type NotificationEventType =
   | 'quota_credential'
   /** serve is up but log parsing has stopped completing. */
   | 'parse_stalled'
+  /** A machine that used to report to the hub has not, for a long time. */
+  | 'spoke_silent'
+  /** This machine has not been able to read a tool's quota for a long time. */
+  | 'quota_outage'
   | 'test'
 
 export interface NotificationEventsConfig {
@@ -564,6 +568,142 @@ export function formatCredentialExpiredMessage(input: CredentialExpiredInput): D
   const recovery = CREDENTIAL_RECOVERY[input.tool]
   if (recovery) lines.push(recovery)
 
+  return capMessage(title, lines.join('\n'))
+}
+
+// ── Things that have gone on for a long time ──────────────────────────────
+
+const DAY_MS = 24 * 3600_000
+
+/**
+ * When a spoke's silence is first worth a message.
+ *
+ * Chosen from the gaps actually seen between active days, not picked: the
+ * gaps of 4 days or more between active days were, on the work PC,
+ * 4, 6, 7, 10, 10 and 11 days, and on the laptop 6 and 9 days plus one of
+ * 46. 14 days clears all of them but the 46. A machine meant to sit idle longer than that is given
+ * more room per machine through the existing hubSilenceHours - which can
+ * only lengthen this, never shorten it.
+ */
+export const SPOKE_SILENCE_NOTIFY_MS = 14 * DAY_MS
+
+/**
+ * When a failing quota fetch is first worth a message, whatever the kind.
+ *
+ * The longest failure seen to clear by itself was about 2.5 hours (a 429).
+ * The one that needed a person lasted 77 days. A day sits well clear of the
+ * first and still catches the second in its first day.
+ */
+export const QUOTA_OUTAGE_NOTIFY_MS = DAY_MS
+
+/** How often a condition that has not cleared is mentioned again. */
+export const OUTAGE_RENOTIFY_MS = 7 * DAY_MS
+
+/**
+ * Which weekly notice an ongoing condition is due, or null if none yet.
+ *
+ * Week 0 is the first notice, at `notifyAfterMs` into the condition; each
+ * week after that has its own number. A caller that puts this number and
+ * the condition's start in a dedupe key gets one message per week per
+ * condition, and nothing at all once the condition ends - because then it
+ * is not asked. A long-running condition first noticed late (serve was off,
+ * or this code is new) gets the current week's notice only, never a backlog.
+ */
+export function outageNoticeWeek(startedAt: number, now: number, notifyAfterMs: number): number | null {
+  if (!Number.isFinite(startedAt) || !Number.isFinite(now)) return null
+  const past = now - startedAt - notifyAfterMs
+  if (past < 0) return null
+  return Math.floor(past / OUTAGE_RENOTIFY_MS)
+}
+
+/** "11/05 21:30", local time: these spans run over days, so the date matters. */
+function monthDayClock(ms: number): string {
+  const date = new Date(ms)
+  return `${date.getMonth() + 1}/${date.getDate()} ${clockHHMM(ms)}`
+}
+
+/** "37日" / "26時間" / "40分" - long spans, in the unit a person would use. */
+export function formatElapsedJa(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0分'
+  if (ms >= 2 * DAY_MS) return `${Math.floor(ms / DAY_MS)}日`
+  if (ms >= 3600_000) return `${Math.floor(ms / 3600_000)}時間`
+  return `${Math.max(1, Math.floor(ms / 60_000))}分`
+}
+
+export interface SpokeSilentInput {
+  /** The quiet machine's own name, as its last heartbeat gave it. */
+  spokeDevice: string
+  lastHeartbeatAt: number
+  /** Which weekly notice this is; 0 is the first. */
+  week: number
+  now: number
+  config?: NotificationRulesConfig
+}
+
+/**
+ * "This machine has not reported in since …" - and nothing more.
+ *
+ * Says that it is quiet and never that it is broken. The hub cannot tell a
+ * machine that stopped working from one nobody has switched on, and the one
+ * time this happened for real neither was the case: both spokes were fine,
+ * sending to a hub name that no longer existed. A message that guessed would
+ * have guessed wrong.
+ */
+export function formatSpokeSilentMessage(input: SpokeSilentInput): DiscordMessage {
+  const prefix = input.config?.prefix ?? DEFAULT_NOTIFICATION_PREFIX
+  const elapsed = input.now - input.lastHeartbeatAt
+  const title = `${prefix}🔇 ${input.spokeDevice || 'unknown'}｜${formatElapsedJa(elapsed)}間 ハブに届いていません`
+  const lines = [
+    `最後に届いたのは ${monthDayClock(input.lastHeartbeatAt)}（${formatElapsedJa(elapsed)}前）。`,
+    '止まっているのか、使われていないだけなのかは、ハブからは分かりません。',
+    'その端末で serve が動いているか、送り先（set-hub）が今のハブを指しているかで確かめられます。',
+    input.week > 0
+      ? `続いている間は週に1回お知らせします（${input.week + 1}回目）。`
+      : '続いている間は週に1回お知らせします。',
+  ]
+  return capMessage(title, lines.join('\n'))
+}
+
+const QUOTA_ERROR_KIND_JA: Record<string, string> = {
+  auth: '資格情報',
+  parse: '資格情報の読み取り',
+  network: '通信',
+  api: '利用枠の API の応答',
+}
+
+export interface QuotaOutageInput {
+  device: string
+  tool: string
+  /** classifyQuotaError's kind for the latest failure. */
+  kind: string
+  lastSuccessAt: number
+  week: number
+  now: number
+  config?: NotificationRulesConfig
+}
+
+/**
+ * "This tool's quota has not been readable since …".
+ *
+ * The start is the last success, not the first failure: nothing stores the
+ * first failure, and the time the numbers stopped being current is what the
+ * reader needs anyway. So a spell with serve switched off counts too - the
+ * figures on the screen were just as old.
+ */
+export function formatQuotaOutageMessage(input: QuotaOutageInput): DiscordMessage {
+  const prefix = input.config?.prefix ?? DEFAULT_NOTIFICATION_PREFIX
+  const elapsed = input.now - input.lastSuccessAt
+  const tool = toolDisplayName(input.tool)
+  const title = `${prefix}⚠️ ${input.device || 'unknown'}｜${tool}｜利用枠を${formatElapsedJa(elapsed)}間 取得できていません`
+  const lines = [
+    `最後に取得できたのは ${monthDayClock(input.lastSuccessAt)}（${formatElapsedJa(elapsed)}前）。それ以降は取得できていません。`,
+    `直近の失敗: ${QUOTA_ERROR_KIND_JA[input.kind] ?? input.kind}`,
+  ]
+  const recovery = input.kind === 'auth' ? CREDENTIAL_RECOVERY[input.tool] : undefined
+  if (recovery) lines.push(recovery)
+  lines.push(input.week > 0
+    ? `続いている間は週に1回お知らせします（${input.week + 1}回目）。`
+    : '続いている間は週に1回お知らせします。')
   return capMessage(title, lines.join('\n'))
 }
 

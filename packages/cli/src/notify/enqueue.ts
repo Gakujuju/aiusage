@@ -4,6 +4,11 @@ import {
   forecastQuota,
   formatCredentialExpiredMessage,
   formatQuotaMessage,
+  formatQuotaOutageMessage,
+  formatSpokeSilentMessage,
+  outageNoticeWeek,
+  QUOTA_OUTAGE_NOTIFY_MS,
+  SPOKE_SILENCE_NOTIFY_MS,
   formatSessionMessage,
   notifyStateFor,
   resolveProjectDisplayName,
@@ -21,6 +26,7 @@ import {
 } from '../db/notifications.js'
 import { countPushSubscriptions } from '../db/push-subscriptions.js'
 import type { RecordSummary } from '../db/quota-history.js'
+import { hubHealth } from '../db/heartbeats.js'
 
 /**
  * Turning things that happened into things to say.
@@ -310,7 +316,7 @@ export interface QuotaNotifyContext extends NotifyContext {
  */
 export function notifyParseStalled(
   ctx: QuotaNotifyContext,
-  info: { stalledSince: number; intervalMs: number },
+  info: { stalledSince: number; intervalMs: number; runningMsSinceParse: number },
 ): boolean {
   if (ctx.config?.enabled !== true) return false
 
@@ -341,6 +347,104 @@ export function notifyParseStalled(
     deviceInstanceId: ctx.deviceInstanceId,
     drop: !ctx.isNotifier,
   }) > 0
+}
+
+/**
+ * Say which spokes have gone quiet, once a week for as long as they stay so.
+ *
+ * Quiet means no heartbeat, nothing more. The dedupe key carries the last
+ * heartbeat - the identity of this silence - and the week number, so each
+ * week of one silence is one message, and the first heartbeat after it ends
+ * the series without anything having to be cleared.
+ *
+ * The threshold is SPOKE_SILENCE_NOTIFY_MS, or a machine's own
+ * hubSilenceHours where that is longer. A machine that has never sent a
+ * heartbeat is not listed by hubHealth and so is never called silent here.
+ */
+export function notifySilentSpokes(
+  ctx: NotifyContext,
+  options: { silenceHours?: Record<string, number> } = {},
+): number {
+  if (ctx.config?.enabled !== true) return 0
+  let enqueued = 0
+  const configured = options.silenceHours ?? {}
+  for (const spoke of hubHealth(ctx.db, { silenceHours: configured, now: () => ctx.now })) {
+    if (spoke.deviceInstanceId === ctx.deviceInstanceId) continue
+    const ownHours = configured[spoke.deviceInstanceId]
+    const notifyAfter = Math.max(SPOKE_SILENCE_NOTIFY_MS, Number.isFinite(ownHours) ? ownHours * 3600_000 : 0)
+    const week = outageNoticeWeek(spoke.lastHeartbeatAt, ctx.now, notifyAfter)
+    if (week == null) continue
+    const message = formatSpokeSilentMessage({
+      spokeDevice: spoke.device || spoke.deviceInstanceId.slice(0, 8),
+      lastHeartbeatAt: spoke.lastHeartbeatAt,
+      week,
+      now: ctx.now,
+      config: ctx.config,
+    })
+    enqueued += fanOutNotification(ctx, {
+      eventType: 'spoke_silent',
+      subjectKind: 'system',
+      subjectId: spoke.deviceInstanceId,
+      dedupeKey: `spokesilent:${spoke.deviceInstanceId}:${spoke.lastHeartbeatAt}:w${week}`,
+      title: message.title,
+      body: message.body,
+      payload: { lastHeartbeatAt: spoke.lastHeartbeatAt, week, notifyAfterMs: notifyAfter },
+      deviceInstanceId: ctx.deviceInstanceId,
+      drop: !ctx.isNotifier,
+    }) > 0 ? 1 : 0
+  }
+  return enqueued
+}
+
+/**
+ * Say which tools' quotas this machine has not been able to read for a day,
+ * then once a week while that lasts. Any kind of failure counts.
+ *
+ * Read from quota_current rather than from the round's summary, because the
+ * question is about time, not about this round: last_success_at holds still
+ * through every failed poll and moves on the first good one, which both
+ * dates the outage and ends it. A tool that has never answered on this
+ * machine has no row and so no date to count from; it is not reported here.
+ *
+ * Independent of the immediate "credentials expired" notice, which still
+ * goes out on the first auth failure. That one says what broke; these say
+ * that it is still broken.
+ */
+export function notifyQuotaOutages(ctx: QuotaNotifyContext): number {
+  if (ctx.config?.enabled !== true) return 0
+  const rows = ctx.db.prepare(`
+    SELECT tool, MAX(last_success_at) AS last_success_at, MAX(last_error_kind) AS kind
+    FROM quota_current
+    WHERE device_instance_id = ? AND last_error_kind != ''
+    GROUP BY tool
+  `).all(ctx.deviceInstanceId) as Array<{ tool: string; last_success_at: number | null; kind: string }>
+  let enqueued = 0
+  for (const row of rows) {
+    if (row.last_success_at == null) continue
+    const week = outageNoticeWeek(row.last_success_at, ctx.now, QUOTA_OUTAGE_NOTIFY_MS)
+    if (week == null) continue
+    const message = formatQuotaOutageMessage({
+      device: ctx.device,
+      tool: row.tool,
+      kind: row.kind,
+      lastSuccessAt: row.last_success_at,
+      week,
+      now: ctx.now,
+      config: ctx.config,
+    })
+    enqueued += fanOutNotification(ctx, {
+      eventType: 'quota_outage',
+      subjectKind: 'quota',
+      subjectId: row.tool,
+      dedupeKey: `quotaoutage:${row.tool}:${row.last_success_at}:w${week}`,
+      title: message.title,
+      body: message.body,
+      payload: { lastSuccessAt: row.last_success_at, kind: row.kind, week },
+      deviceInstanceId: ctx.deviceInstanceId,
+      drop: !ctx.isNotifier,
+    }) > 0 ? 1 : 0
+  }
+  return enqueued
 }
 
 /** Queue whatever a quota round turned up. */

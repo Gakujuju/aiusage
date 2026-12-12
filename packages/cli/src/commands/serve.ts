@@ -21,7 +21,7 @@ import { AgentSessionEmitter, applyAgentEvents, decayStaleSessions } from '../db
 import { NotificationSender } from '../notify/discord.js'
 import { runPushNotificationTick } from '../notify/webpush-tick.js'
 import { requeueInFlightNotifications } from '../db/notifications.js'
-import { notifyEscalations, notifyParseStalled, notifyQuotaSummary, notifySessionChange } from '../notify/enqueue.js'
+import { notifyEscalations, notifyParseStalled, notifyQuotaOutages, notifyQuotaSummary, notifySessionChange, notifySilentSpokes } from '../notify/enqueue.js'
 import { drainAgentEventSpool } from './agent-event.js'
 import { runHubUpload, type HubUploadResult } from '../sync/hub-upload.js'
 import { runCodexLogTick } from '../agent/codex-log-watcher.js'
@@ -229,6 +229,7 @@ export function createHubUploadReporter(
 
 const MAX_PORT_ATTEMPTS = 10
 const AGENT_REAPER_INTERVAL_MS = 15_000
+const SILENT_SPOKE_CHECK_MS = 10 * 60_000
 const CODEX_LOG_INTERVAL_MS = 5_000
 const PORT_FILE = join(AIUSAGE_DIR, '.serve-port')
 
@@ -383,6 +384,7 @@ export function serve(options: ServeOptions): void {
         now: Date.now(),
       }, { thresholds: loadConfig()?.notifications?.quota?.thresholds })
       notifyQuotaSummary(notifyContext(), recorded)
+      notifyQuotaOutages(notifyContext())
       return recorded
     })
 
@@ -593,6 +595,23 @@ export function serve(options: ServeOptions): void {
       notifyEscalations(notifyContext())
     }).catch((err) => console.error('[serve] agent session reaper failed:', err))
   }, AGENT_REAPER_INTERVAL_MS)
+
+  /*
+   * Spokes that have gone quiet. The threshold is two weeks, so every ten
+   * minutes is ample; a repeat inside the same week collides on the dedupe
+   * key and costs one failed insert. The first look is a minute after start,
+   * not at once, so a restart does not race the first sync from a spoke that
+   * was only waiting for the hub to come back.
+   */
+  const checkSilentSpokes = () => {
+    if (runtimeSettings.isParseInFlight()) return
+    void runDbWrite(() => notifySilentSpokes(notifyContext(), { silenceHours: loadConfig()?.hubSilenceHours ?? {} }))
+      .catch((err) => console.error('[serve] silent-spoke check failed:', err))
+  }
+  const silentSpokeFirstLook = setTimeout(checkSilentSpokes, 60_000)
+  silentSpokeFirstLook.unref()
+  const silentSpokeWatcher = setInterval(checkSilentSpokes, SILENT_SPOKE_CHECK_MS)
+  silentSpokeWatcher.unref()
 
   // Codex has no hooks, so its lifecycle is read out of the rollout logs it
   // already writes (D18). Skipped while a parse is in flight for the same
@@ -866,6 +885,8 @@ export function serve(options: ServeOptions): void {
     runtimeSettings.stop()
     clearInterval(agentReaper)
     clearInterval(codexLogWatcher)
+    clearTimeout(silentSpokeFirstLook)
+    clearInterval(silentSpokeWatcher)
     clearInterval(pushSender)
     clearInterval(portFileHeartbeat)
     notificationSender.stop()
@@ -885,6 +906,8 @@ export function serve(options: ServeOptions): void {
     runtimeSettings.stop()
     clearInterval(agentReaper)
     clearInterval(codexLogWatcher)
+    clearTimeout(silentSpokeFirstLook)
+    clearInterval(silentSpokeWatcher)
     clearInterval(pushSender)
     clearInterval(portFileHeartbeat)
     notificationSender.stop()
@@ -900,6 +923,8 @@ export function serve(options: ServeOptions): void {
     runtimeSettings.stop()
     clearInterval(agentReaper)
     clearInterval(codexLogWatcher)
+    clearTimeout(silentSpokeFirstLook)
+    clearInterval(silentSpokeWatcher)
     clearInterval(pushSender)
     clearInterval(portFileHeartbeat)
     notificationSender.stop()
